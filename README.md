@@ -67,6 +67,28 @@ bbs secret list --metadata 00000000-0000-0000-0000-000000000000
 
 Metadata output is tab-separated as `key`, `id`, either `empty` or `non-empty`, and `note`, sorted by key. The command retrieves each value only to determine its state; it never prints a value.
 
+### Find a secret across projects
+
+```bash
+bbs secret find -- DATABASE_PASSWORD
+bbs secret find --json -- DATABASE_PASSWORD
+```
+
+The key is matched exactly and case-sensitively. The search uses the token's
+organization-wide secret identifier list, without fetching values or notes.
+It returns one row per matching secret and project, including duplicate keys.
+Secrets without a project are not included.
+
+Text output is tab-separated: quoted project name, project ID, and secret ID.
+JSON output is an array of objects with `id` (secret ID), `key`, `project_id`, and
+`project_name`. An ID returned by Bitwarden without a resolvable project name
+is still shown, with `<unknown>` in text and `null` in JSON.
+
+No matches is a successful search: text reports that no match is visible to
+the token, and JSON returns `[]`. It does not prove global absence. If a
+required listing fails, the command exits nonzero without reporting matches;
+JSON mode uses the safe runtime error format below.
+
 ### Identifier-only JSON inventory
 
 For automation, use the following fixed commands (put `--` before project names

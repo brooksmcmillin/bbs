@@ -13,6 +13,7 @@ fn json_runtime_errors_have_empty_stdout_and_no_token_details() {
     for args in [
         vec!["project", "list", "--json"],
         vec!["secret", "list", "--json", "--", "-project café\t\n\""],
+        vec!["secret", "find", "--json", "--", "-KEY"],
     ] {
         for token in [None, Some("TOKEN_MARKER VALUE_MARKER NOTE_MARKER")] {
             let mut command = cli();
@@ -29,6 +30,23 @@ fn json_runtime_errors_have_empty_stdout_and_no_token_details() {
             );
         }
     }
+}
+
+#[test]
+fn find_takes_a_key_but_no_project_or_metadata_flag() {
+    for args in [vec!["KEY", "project"], vec!["--metadata", "KEY"], vec![]] {
+        let output = cli().args(["secret", "find"]).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+    }
+    let output = cli().args(["secret", "find", "KEY"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("BWS_ACCESS_TOKEN")
+    );
 }
 
 #[test]

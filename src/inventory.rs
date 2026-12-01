@@ -1,7 +1,9 @@
-use std::fmt;
+use std::{collections::HashMap, fmt};
 
 use bitwarden::secrets_manager::{
-    SecretsManagerClient, projects::ProjectsListRequest, secrets::SecretIdentifiersByProjectRequest,
+    SecretsManagerClient,
+    projects::ProjectsListRequest,
+    secrets::{SecretIdentifiersByProjectRequest, SecretIdentifiersRequest},
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -20,6 +22,21 @@ pub(crate) struct Secret {
 }
 
 #[derive(Debug)]
+pub(crate) struct OrganizationSecret {
+    id: Uuid,
+    key: String,
+    project_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Serialize)]
+struct SecretMatch<'a> {
+    id: Uuid,
+    key: &'a str,
+    project_id: Uuid,
+    project_name: Option<&'a str>,
+}
+
+#[derive(Debug)]
 pub(crate) struct InventoryError(&'static str);
 
 impl fmt::Display for InventoryError {
@@ -34,6 +51,10 @@ impl std::error::Error for InventoryError {}
 pub(crate) trait InventoryApi {
     async fn projects(&self, organization_id: Uuid) -> Result<Vec<Project>, InventoryError>;
     async fn secrets(&self, project_id: Uuid) -> Result<Vec<Secret>, InventoryError>;
+    async fn organization_secrets(
+        &self,
+        organization_id: Uuid,
+    ) -> Result<Vec<OrganizationSecret>, InventoryError>;
 }
 
 impl InventoryApi for SecretsManagerClient {
@@ -69,6 +90,75 @@ impl InventoryApi for SecretsManagerClient {
             })
             .collect())
     }
+
+    async fn organization_secrets(
+        &self,
+        organization_id: Uuid,
+    ) -> Result<Vec<OrganizationSecret>, InventoryError> {
+        let response = self
+            .secrets()
+            .list(&SecretIdentifiersRequest { organization_id })
+            .await
+            .map_err(|_| InventoryError("secrets_unavailable"))?;
+        Ok(response
+            .data
+            .into_iter()
+            .map(|secret| OrganizationSecret {
+                id: secret.id,
+                key: secret.key,
+                project_ids: secret.project_ids,
+            })
+            .collect())
+    }
+}
+
+pub(crate) async fn write_find(
+    api: &impl InventoryApi,
+    organization_id: Uuid,
+    key: &str,
+    json: bool,
+    output: &mut impl std::io::Write,
+) -> anyhow::Result<()> {
+    let secrets = api.organization_secrets(organization_id).await?;
+    let matches = secrets
+        .iter()
+        .filter(|secret| secret.key == key)
+        .flat_map(|secret| secret.project_ids.iter().map(move |&id| (id, secret.id)))
+        .collect::<Vec<_>>();
+
+    let projects = if matches.is_empty() {
+        Vec::new()
+    } else {
+        api.projects(organization_id).await?
+    };
+    let names: HashMap<_, _> = projects.iter().map(|p| (p.id, p.name.as_str())).collect();
+    let mut rows: Vec<_> = matches
+        .into_iter()
+        .map(|(project_id, id)| SecretMatch {
+            id,
+            key,
+            project_id,
+            project_name: names.get(&project_id).copied(),
+        })
+        .collect();
+    rows.sort_by_key(|row| (row.project_name, row.project_id, row.id));
+    if json {
+        writeln!(output, "{}", serde_json::to_string(&rows)?)?;
+    } else if rows.is_empty() {
+        writeln!(
+            output,
+            "No matching secret in projects visible to this token."
+        )?;
+    } else {
+        for row in rows {
+            let name = row
+                .project_name
+                .map_or_else(|| "<unknown>".to_owned(), |name| format!("{name:?}"));
+            writeln!(output, "{name}\t{}\t{}", row.project_id, row.id)?;
+        }
+    }
+    output.flush()?;
+    Ok(())
 }
 
 pub(crate) async fn collect(
@@ -107,12 +197,15 @@ pub(crate) async fn write(
     Ok(())
 }
 
-pub(crate) fn error_json(error: &anyhow::Error) -> String {
+pub(crate) fn error_code(error: &anyhow::Error) -> &'static str {
     // Never format an SDK error chain: it can include credentials or response bodies.
-    let code = error
+    error
         .downcast_ref::<InventoryError>()
-        .map_or("inventory_failed", |error| error.0);
-    serde_json::json!({"error": {"code": code}}).to_string()
+        .map_or("inventory_failed", |error| error.0)
+}
+
+pub(crate) fn error_json(error: &anyhow::Error) -> String {
+    serde_json::json!({"error": {"code": error_code(error)}}).to_string()
 }
 
 #[cfg(test)]
@@ -137,12 +230,18 @@ mod tests {
         secrets: Vec<Secret>,
         calls: RefCell<Vec<String>>,
         fail: bool,
+        fail_projects: bool,
+        organization_secrets: Vec<(Uuid, &'static str, Vec<Uuid>)>,
     }
 
     impl InventoryApi for Fixture {
         async fn projects(&self, _: Uuid) -> Result<Vec<Project>, InventoryError> {
             self.calls.borrow_mut().push("projects".into());
-            Ok(self.projects.clone())
+            if self.fail_projects {
+                Err(InventoryError("projects_unavailable"))
+            } else {
+                Ok(self.projects.clone())
+            }
         }
         async fn secrets(&self, project_id: Uuid) -> Result<Vec<Secret>, InventoryError> {
             self.calls
@@ -153,6 +252,25 @@ mod tests {
             } else {
                 Ok(self.secrets.clone())
             }
+        }
+
+        async fn organization_secrets(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<OrganizationSecret>, InventoryError> {
+            self.calls.borrow_mut().push("organization_secrets".into());
+            if self.fail {
+                return Err(InventoryError("secrets_unavailable"));
+            }
+            Ok(self
+                .organization_secrets
+                .iter()
+                .map(|(id, key, project_ids)| OrganizationSecret {
+                    id: *id,
+                    key: (*key).into(),
+                    project_ids: project_ids.clone(),
+                })
+                .collect())
         }
     }
 
@@ -165,6 +283,8 @@ mod tests {
             secrets: vec![],
             calls: RefCell::default(),
             fail: false,
+            fail_projects: false,
+            organization_secrets: vec![],
         }
     }
 
@@ -339,6 +459,90 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn find_lists_all_exact_matches_and_keeps_unresolved_project_ids() {
+        let mut api = fixture();
+        let prod = api.projects[0].id;
+        let dev = Uuid::from_u128(2);
+        let unknown = Uuid::from_u128(3);
+        let first = Uuid::from_u128(4);
+        let second = Uuid::from_u128(5);
+        api.projects.push(Project {
+            id: dev,
+            name: "Dev\tAPI".into(),
+        });
+        api.organization_secrets = vec![
+            (second, "-KEY", vec![prod]),
+            (first, "-KEY", vec![prod, unknown, dev]),
+            (Uuid::from_u128(6), "-key", vec![prod]),
+            (Uuid::from_u128(7), "-KEY-extra", vec![prod]),
+            (Uuid::from_u128(8), "-KEY", vec![]),
+        ];
+        let mut output = Vec::new();
+        write_find(&api, Uuid::nil(), "-KEY", true, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(*api.calls.borrow(), ["organization_secrets", "projects"]);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output).unwrap(),
+            json!([
+                {"id": first, "key": "-KEY", "project_id": unknown, "project_name": null},
+                {"id": first, "key": "-KEY", "project_id": dev, "project_name": "Dev\tAPI"},
+                {"id": first, "key": "-KEY", "project_id": prod, "project_name": "Production API"},
+                {"id": second, "key": "-KEY", "project_id": prod, "project_name": "Production API"},
+            ])
+        );
+
+        output.clear();
+        write_find(&api, Uuid::nil(), "-KEY", false, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!(
+                "<unknown>\t{unknown}\t{first}\n\"Dev\\tAPI\"\t{dev}\t{first}\n\"Production API\"\t{prod}\t{first}\n\"Production API\"\t{prod}\t{second}\n"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn find_distinguishes_no_matches_from_failed_enumeration() {
+        let mut api = fixture();
+        api.fail_projects = true;
+        let mut output = Vec::new();
+        write_find(&api, Uuid::nil(), "KEY", true, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(output, b"[]\n");
+        output.clear();
+        write_find(&api, Uuid::nil(), "KEY", false, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(
+            output,
+            b"No matching secret in projects visible to this token.\n"
+        );
+        assert_eq!(
+            *api.calls.borrow(),
+            ["organization_secrets", "organization_secrets"]
+        );
+
+        api.organization_secrets
+            .push((Uuid::from_u128(2), "KEY", vec![api.projects[0].id]));
+        for (fail, code) in [
+            (false, "projects_unavailable"),
+            (true, "secrets_unavailable"),
+        ] {
+            api.fail = fail;
+            output.clear();
+            let error = write_find(&api, Uuid::nil(), "KEY", true, &mut output)
+                .await
+                .unwrap_err();
+            assert!(output.is_empty());
+            assert_eq!(error_code(&error), code);
+        }
+    }
+
     // Exercise the real SDK HTTP adapter, recording every request (including forbidden ones).
     // Empty identifier responses need no encryption key; no live token is used.
     #[tokio::test]
@@ -368,12 +572,12 @@ mod tests {
                     requests.push(line.clone());
                     requests.len()
                 };
-                let (status, body) = if index > 2 {
+                let (status, body) = if index > 3 {
                     (
                         "500 Internal Server Error",
                         r#"{"error":"TOKEN_MARKER VALUE_MARKER NOTE_MARKER"}"#,
                     )
-                } else if line.contains("/projects/") {
+                } else if line.contains("/secrets ") {
                     (
                         "200 OK",
                         r#"{"secrets":[],"value":"VALUE_MARKER","note":"NOTE_MARKER"}"#,
@@ -391,12 +595,19 @@ mod tests {
         let project = Uuid::from_u128(1);
         let projects = InventoryApi::projects(&client, Uuid::nil()).await;
         let secrets = InventoryApi::secrets(&client, project).await;
+        let organization_secrets = InventoryApi::organization_secrets(&client, Uuid::nil()).await;
         let project_error = InventoryApi::projects(&client, Uuid::nil()).await;
         let secret_error = InventoryApi::secrets(&client, project).await;
+        let organization_error = InventoryApi::organization_secrets(&client, Uuid::nil()).await;
         done.store(true, Ordering::SeqCst);
         server.join().unwrap();
         assert!(projects.unwrap().is_empty());
         assert!(secrets.unwrap().is_empty());
+        assert!(organization_secrets.unwrap().is_empty());
+        assert_eq!(
+            error_code(&organization_error.unwrap_err().into()),
+            "secrets_unavailable"
+        );
         assert_eq!(
             error_json(&project_error.unwrap_err().into()),
             r#"{"error":{"code":"projects_unavailable"}}"#
@@ -410,8 +621,10 @@ mod tests {
             vec![
                 format!("GET /organizations/{}/projects HTTP/1.1", Uuid::nil()),
                 format!("GET /projects/{project}/secrets HTTP/1.1"),
+                format!("GET /organizations/{}/secrets HTTP/1.1", Uuid::nil()),
                 format!("GET /organizations/{}/projects HTTP/1.1", Uuid::nil()),
                 format!("GET /projects/{project}/secrets HTTP/1.1"),
+                format!("GET /organizations/{}/secrets HTTP/1.1", Uuid::nil()),
             ]
         );
     }
