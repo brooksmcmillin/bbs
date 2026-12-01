@@ -92,6 +92,16 @@ enum SecretCommand {
         command: NoteCommand,
     },
 
+    /// Find a secret by exact key across projects visible to this token.
+    Find {
+        /// The exact, case-sensitive secret key.
+        key: String,
+
+        /// Emit identifier-only JSON; never retrieve values or notes.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// List all secret names in a project.
     List {
         /// The project UUID or exact, case-sensitive name whose secrets should be listed.
@@ -191,6 +201,7 @@ async fn dispatch_secret(
         | SecretCommand::Note {
             command: NoteCommand::Set { project, .. },
         } => project,
+        SecretCommand::Find { .. } => unreachable!("find does not take a project"),
     };
     let project_id = resolve(project).await?;
     execute(command, project_id).await
@@ -286,12 +297,27 @@ async fn main() -> Result<()> {
             command: ProjectCommand::List { json: true }
         } | Command::Secret {
             command: SecretCommand::List { json: true, .. }
+                | SecretCommand::Find { json: true, .. }
+        }
+    );
+    let find = matches!(
+        &args.command,
+        Command::Secret {
+            command: SecretCommand::Find { .. }
         }
     );
     match run(args).await {
         Err(error) if json => {
             eprintln!("{}", inventory::error_json(&error));
             std::process::exit(1);
+        }
+        Err(error) if find => {
+            let message = match inventory::error_code(&error) {
+                "secrets_unavailable" => "could not list secret identifiers",
+                "projects_unavailable" => "could not list projects",
+                _ => "check BWS_ACCESS_TOKEN, Bitwarden URLs, and output destination",
+            };
+            bail!("secret search failed: {message}")
         }
         result => result,
     }
@@ -376,6 +402,18 @@ async fn run(args: Args) -> Result<()> {
             .context("write projects")?;
             return Ok(());
         }
+        Command::Secret {
+            command: SecretCommand::Find { key, json },
+        } => {
+            return inventory::write_find(
+                &client,
+                organization_id.into(),
+                &key,
+                json,
+                &mut std::io::stdout().lock(),
+            )
+            .await;
+        }
         Command::Secret { command } => command,
     };
     dispatch_secret(
@@ -395,6 +433,7 @@ async fn execute_secret_command(
     project_id: Uuid,
 ) -> Result<()> {
     let (key, stdin, note, upsert) = match command {
+        SecretCommand::Find { .. } => unreachable!("find does not take a project"),
         SecretCommand::List { metadata, .. } => {
             let identifiers = client
                 .secrets()
@@ -891,6 +930,7 @@ mod tests {
                 | SecretCommand::Note {
                     command: NoteCommand::Set { project, .. },
                 } => project,
+                other => panic!("expected a project-scoped command, got {other:?}"),
             };
             assert_eq!(project, "Production API");
         }
